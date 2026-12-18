@@ -3,7 +3,8 @@
 //! Входи (активний рівень 1):
 //!   PD0 пуск, PD1 стоп, PD2 імпульси датчика протоку (INT0, 450 імп/л),
 //!   PD4 нижній рівень у баці (1 = вода є), PD5 верхній рівень (1 = вода є),
-//!   PD6 кінцевик дверей (1 = зачинені, лише індикація).
+//!   PD6 кінцевик дверей (1 = зачинені). Відчинені = обслуговування: на екрані
+//!   підсумки (видана вода, час роботи насоса видачі); набір і видача працюють далі.
 //! Виходи (1 = увімкнено):
 //!   PB6 насос набору в бак, PB1 насос видачі, PB5 клапан видачі, PB7 обігрів труб.
 //! I2C (PC4/PC5): дисплей HD44780 20x4 через PCF8574, датчик SHT3x.
@@ -23,6 +24,8 @@ mod charset;
 mod control;
 mod lcd;
 mod sht3x;
+mod storage;
+mod totals;
 mod twi;
 
 use core::cell::{Cell, RefCell};
@@ -33,8 +36,9 @@ use embedded_hal::i2c::I2c as _;
 use embedded_hal_bus::i2c::RefCellDevice;
 use panic_halt as _;
 
-use control::{Control, Disp, PORTION_PULSES, PULSES_PER_L, StopReason};
+use control::{Control, Disp, LIMIT_LITERS, PAUSE_TIMEOUT_MS, PULSES_PER_L, PauseReason, StopReason};
 use lcd::{Frame, Lcd};
+use storage::{Store, Totals};
 use twi::Twi;
 
 // ============================== Налаштування ==============================
@@ -47,6 +51,12 @@ const HEAT_OFF_T10: i16 = 50;
 const SHT_PERIOD_MS: u32 = 2_000;
 const SHT_MAX_ERRORS: u8 = 3;
 
+/// Підсумки пишуться в EEPROM через стільки після завершення дози, якщо нова
+/// не почалася (кілька покупців поспіль - один запис), але не пізніше ніж через
+/// SAVE_MAX_DELAY_MS після першої незбереженої зміни. Відчинення дверей - запис одразу.
+const SAVE_PAUSE_MS: u32 = 60_000;
+const SAVE_MAX_DELAY_MS: u32 = 15 * 60_000;
+
 /// Утримання СТОП у режимі очікування -> сервісний екран.
 const SERVICE_HOLD_MS: u32 = 3_000;
 
@@ -58,9 +68,8 @@ const LCD_REFRESH_MS: u32 = 250;
 /// Як часто переініціалізувати дисплей (і шукати його, якщо відпав).
 const LCD_REINIT_MS: u32 = 5_000;
 
-/// EEPROM: [0]=0xA5, [1..3]=запуски u16; [3]=0x5A, [4..8]=усього імпульсів u32.
+/// EEPROM: [0]=0xA5, [1..3]=лічильник запусків u16; підсумки - див. `storage.rs`.
 const EE_MAGIC: u8 = 0xA5;
-const EE_MAGIC2: u8 = 0x5A;
 
 type CoreClock = atmega_hal::clock::MHz8;
 type Delay = atmega_hal::delay::Delay<CoreClock>;
@@ -122,6 +131,58 @@ fn put_temp(f: &mut Frame, t10: i16) {
     ufmt::uwrite!(f, "{}.{}", a / 10, a % 10).ok();
 }
 
+/// Рядок 1: «Налито: X.XX л».
+fn put_poured(f: &mut Frame, p: u32) {
+    f.at(0, 1).text("Налито: ");
+    put_fixed2(f, centiliters(p));
+    f.text(" л");
+}
+
+fn put_temp_or_err(f: &mut Frame, temp: Option<i16>) {
+    match temp {
+        Some(t) => {
+            put_temp(f, t);
+            f.text("C");
+        }
+        None => {
+            f.text("помилка");
+        }
+    }
+}
+
+fn tank_state(c: &Control) -> &'static str {
+    if !c.low {
+        "порож"
+    } else if c.fill_on {
+        "набір"
+    } else {
+        "повн."
+    }
+}
+
+/// Рядки 1-2: усього видано (л) і напрацювання насоса видачі (год:хв:с).
+fn put_totals(f: &mut Frame, t: &Totals) {
+    f.at(0, 1).text("Вода: ");
+    ufmt::uwrite!(f, "{}.", t.liters).ok();
+    let c = t.centi();
+    if c < 10 {
+        f.put(b'0');
+    }
+    ufmt::uwrite!(f, "{} л", c).ok();
+    f.at(0, 2).text("Насос: ");
+    let s = t.pump_s;
+    ufmt::uwrite!(f, "{}:", s / 3600).ok();
+    let (m, sec) = ((s / 60) % 60, s % 60);
+    if m < 10 {
+        f.put(b'0');
+    }
+    ufmt::uwrite!(f, "{}:", m).ok();
+    if sec < 10 {
+        f.put(b'0');
+    }
+    ufmt::uwrite!(f, "{}", sec).ok();
+}
+
 // ================================== main ==================================
 
 #[atmega_hal::entry]
@@ -163,14 +224,8 @@ fn main() -> ! {
     let b = boots.to_le_bytes();
     ee.write_byte(1, b[0]);
     ee.write_byte(2, b[1]);
-    let mut saved_total: u32 = if ee.read_byte(3) == EE_MAGIC2 {
-        let mut t = [0u8; 4];
-        ee.read(4, &mut t).ok();
-        u32::from_le_bytes(t)
-    } else {
-        0
-    };
-    interrupt::free(|cs| CTRL.borrow(cs).borrow_mut().total_pulses = saved_total);
+    let (mut store, mut saved) = Store::load(&mut ee);
+    interrupt::free(|cs| CTRL.borrow(cs).borrow_mut().totals = saved);
 
     // --- Таймер0: 1 мс (8 МГц / 64 / 125) ---
     dp.TC0.tccr0a().write(|w| w.wgm0().ctc());
@@ -206,6 +261,11 @@ fn main() -> ! {
     let mut sht_pending = false;
     let mut sht_t: u32 = now;
     let mut heat_on = true;
+
+    let mut last_totals = saved;
+    let mut last_change_t: u32 = now;
+    let mut dirty_since: Option<u32> = None;
+    let mut prev_door_closed = true;
 
     let mut frame = Frame::new();
     let mut lcd_t: u32 = now;
@@ -292,12 +352,25 @@ fn main() -> ! {
             k.heat_on = heat_on;
         });
 
-        // ---------------- EEPROM: загальний об'єм після видачі ----------------
-        if c.total_pulses != saved_total {
-            saved_total = c.total_pulses;
-            ee.write_byte(3, EE_MAGIC2);
-            ee.write(4, &saved_total.to_le_bytes()).ok();
+        // ---------------- EEPROM: підсумки з паузою після видач ----------------
+        if c.totals != last_totals {
+            last_totals = c.totals;
+            last_change_t = now;
+            dirty_since.get_or_insert(now);
         }
+        if let Some(since) = dirty_since {
+            let dispensing = c.dose_active();
+            let door_opened = prev_door_closed && !c.door_closed;
+            let pause_over = !dispensing && now.wrapping_sub(last_change_t) >= SAVE_PAUSE_MS;
+            let too_long = now.wrapping_sub(since) >= SAVE_MAX_DELAY_MS;
+            if door_opened || pause_over || too_long {
+                saved = c.totals;
+                dirty_since = None;
+                // false = усі 63 слоти зношені; тоді видно «зн:63» на сервісному екрані
+                let _ = store.save(&mut ee, &saved);
+            }
+        }
+        prev_door_closed = c.door_closed;
 
         // ---------------- Дисплей ----------------
         // Періодично: відновити шину, перевірити дисплей і переініціалізувати його
@@ -331,62 +404,81 @@ fn main() -> ! {
                 }
                 f.at(14, 1);
                 ufmt::uwrite!(f, "{}", interrupt::free(|cs| PULSES.borrow(cs).get())).ok();
-                f.at(0, 2).text("Всього: ");
-                put_fixed2(f, centiliters(c.total_pulses));
-                f.text(" л");
-                f.at(0, 3).text("Запусків: ");
+                f.at(0, 2).text("Запусків: ");
                 ufmt::uwrite!(f, "{}", boots).ok();
+                // номер останнього запису підсумків і кількість зношених слотів
+                f.at(0, 3).text("EE №");
+                ufmt::uwrite!(f, "{} зн:{}", store.seq, store.bad_slots()).ok();
+            } else if !c.door_closed {
+                // Обслуговування: двері відчинені. Набір і видача працюють як завжди.
+                if c.dose_active() {
+                    f.at(0, 0).text("Обсл. Видача ");
+                    put_fixed2(f, centiliters(c.dose_poured()));
+                } else {
+                    f.at(0, 0).text("ОБСЛУГОВУВАННЯ");
+                }
+                put_totals(f, &c.totals);
+                f.at(0, 3).text("Бак:");
+                f.text(tank_state(&c));
+                f.text(" T:");
+                put_temp_or_err(f, temp);
             } else {
+                let mut temp_line = true;
                 match c.disp {
                     Disp::Idle => {
                         f.at(0, 0).text(if c.low { "Натисніть ПУСК" } else { "НЕМАЄ ВОДИ" });
-                        f.at(0, 1).text("Порція: ");
-                        put_fixed2(f, centiliters(PORTION_PULSES));
-                        f.text(" л");
+                        f.at(0, 1).text("СТОП: пауза/кінець");
                         f.at(0, 2).text("Бак:");
-                        f.text(if !c.low { "порож" } else if c.fill_on { "набір" } else { "повн." });
-                        f.text(" Двері:");
-                        f.text(if c.door_closed { "зачн" } else { "ВІДЧ" });
+                        f.text(tank_state(&c));
                     }
-                    Disp::Run { t0 } => {
-                        f.at(0, 0).text("Видача...  СТОП-стоп");
-                        f.at(0, 1).text("Налито: ");
-                        put_fixed2(f, centiliters(c.poured()));
-                        f.text(" л");
+                    Disp::Run { .. } => {
+                        f.at(0, 0).text("Видача... СТОП-пауза");
+                        put_poured(f, c.dose_poured());
                         f.at(0, 2);
-                        ufmt::uwrite!(f, "{} с  ", now.wrapping_sub(t0) / 1000).ok();
+                        ufmt::uwrite!(f, "{} с  ", c.dose_pump_ms(now) / 1000).ok();
                         ufmt::uwrite!(f, "{}.{} л/хв", c.lpm10 / 10, c.lpm10 % 10).ok();
                     }
-                    Disp::Closing { why, dur, .. } | Disp::Done { why, dur, .. } => {
-                        let poured = match c.disp {
-                            Disp::Done { poured, .. } => poured,
-                            _ => c.poured(),
+                    Disp::Paused { t_off, why } => {
+                        f.at(0, 0);
+                        match why {
+                            PauseReason::Button => {
+                                f.text("ПАУЗА");
+                            }
+                            PauseReason::Limit => {
+                                ufmt::uwrite!(f, "Пауза: ліміт {} л", LIMIT_LITERS).ok();
+                            }
+                            PauseReason::Timeout => {
+                                f.text("Пауза: ліміт часу");
+                            }
+                        }
+                        put_poured(f, c.dose_poured());
+                        f.at(0, 2).text("ПУСК-далі СТОП-стоп");
+                        let left = PAUSE_TIMEOUT_MS.saturating_sub(now.wrapping_sub(t_off)) / 1000;
+                        f.at(0, 3);
+                        ufmt::uwrite!(f, "Автостоп через {} с", left).ok();
+                        temp_line = false;
+                    }
+                    Disp::Closing { why, .. } | Disp::Done { why, .. } => {
+                        let (poured, pump_ms) = match c.disp {
+                            Disp::Done { poured, pump_ms, .. } => (poured, pump_ms),
+                            _ => (c.dose_poured(), c.dose_pump_ms(now)),
                         };
                         f.at(0, 0).text(match why {
-                            StopReason::Full => "Готово! Дякуємо",
-                            StopReason::StopButton => "Зупинено кнопкою",
+                            StopReason::StopButton => "Готово! Дякуємо",
+                            StopReason::PauseTimeout => "Завершено (пауза)",
                             StopReason::NoWater => "Немає води в баці",
                             StopReason::NoFlow => "Немає протоку води",
-                            StopReason::Timeout => "Ліміт часу",
                         });
-                        f.at(0, 1).text("Видано: ");
-                        put_fixed2(f, centiliters(poured));
-                        f.text(" л");
+                        put_poured(f, poured);
                         f.at(0, 2);
-                        ufmt::uwrite!(f, "Час: {}.{} с", dur / 1000, (dur % 1000) / 100).ok();
+                        ufmt::uwrite!(f, "Час: {}.{} с", pump_ms / 1000, (pump_ms % 1000) / 100).ok();
                     }
                 }
-                f.at(0, 3).text("T:");
-                match temp {
-                    Some(t) => {
-                        put_temp(f, t);
-                        f.text("C");
-                    }
-                    None => {
-                        f.text("помилка");
-                    }
+                if temp_line {
+                    f.at(0, 3).text("T:");
+                    put_temp_or_err(f, temp);
+                    f.at(10, 3).text(if heat_on { "обігр:увім" } else { "обігр:вимк" });
                 }
-                f.at(10, 3).text(if heat_on { "обігр:увім" } else { "обігр:вимк" });
             }
             if let Some(l) = lcd.as_mut() {
                 l.draw(f);

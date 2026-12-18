@@ -27,7 +27,8 @@ pub fn read<I: I2c>(i2c: &mut I, addr: u8) -> Option<i16> {
     Some((-450 + (1750 * raw + 32767) / 65535) as i16)
 }
 
-fn crc8(data: &[u8]) -> u8 {
+/// CRC-8 (поліном 0x31, початкове 0xFF), як у SHT3x.
+pub fn crc8(data: &[u8]) -> u8 {
     let mut crc = 0xFFu8;
     for &d in data {
         crc ^= d;

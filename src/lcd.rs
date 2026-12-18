@@ -3,7 +3,7 @@
 //! Розводка типового модуля-перехідника:
 //! P0 = RS, P1 = RW (завжди 0), P2 = E, P3 = підсвітка, P4..P7 = D4..D7.
 //!
-//! Екран малюється у [`Frame`], а [`Lcd::flush`] надсилає на дисплей лише змінені знаки.
+//! Екран малюється у [`Frame`], а [`Lcd::draw`] щоразу виводить його повністю.
 
 use core::convert::Infallible;
 use embedded_hal::{delay::DelayNs, i2c::I2c};
@@ -72,19 +72,26 @@ pub struct Lcd<I, D> {
     i2c: I,
     delay: D,
     addr: u8,
-    shadow: [[u8; COLS]; ROWS],
 }
 
 impl<I: I2c, D: DelayNs> Lcd<I, D> {
     pub fn new(i2c: I, delay: D, addr: u8) -> Self {
-        let mut lcd = Lcd { i2c, delay, addr, shadow: [[b' '; COLS]; ROWS] };
-        lcd.init();
+        let mut lcd = Lcd { i2c, delay, addr };
+        lcd.init(true);
         lcd
     }
 
-    /// Повна ініціалізація контролера (також лікує «сміття» після завад).
-    pub fn init(&mut self) {
-        self.delay.delay_ms(50);
+    pub fn addr(&self) -> u8 {
+        self.addr
+    }
+
+    /// Ініціалізація контролера. Повторна (`full = false`) повертає 4-бітну
+    /// синхронізацію і режими після завад, але не гасить і не очищає екран,
+    /// тому не блимає. Вміст відновить наступний [`Lcd::draw`].
+    pub fn init(&mut self, full: bool) {
+        if full {
+            self.delay.delay_ms(50);
+        }
         // Перехід у 4-бітний режим з будь-якого стану контролера.
         self.nibble(0x3);
         self.delay.delay_ms(5);
@@ -95,14 +102,15 @@ impl<I: I2c, D: DelayNs> Lcd<I, D> {
         self.nibble(0x2);
         self.delay.delay_ms(1);
         self.command(0x28); // 4 біти, 2 логічні рядки (=4 фізичні для 20x4), шрифт 5x8
-        self.command(0x08); // дисплей вимкнено
-        self.command(0x01); // очистити
+        if full {
+            self.command(0x08); // дисплей вимкнено
+            self.command(0x01); // очистити
+        }
         self.command(0x06); // курсор вправо, без зсуву
         self.command(0x0C); // дисплей увімкнено, курсор схований
         for (i, g) in charset::GLYPHS.iter().enumerate() {
             self.create_char(i as u8, g);
         }
-        self.shadow = [[b' '; COLS]; ROWS];
     }
 
     fn nibble(&mut self, n: u8) {
@@ -132,22 +140,12 @@ impl<I: I2c, D: DelayNs> Lcd<I, D> {
         self.command(0x80);
     }
 
-    /// Виводить на дисплей знаки, що відрізняються від показаних.
-    pub fn flush(&mut self, f: &Frame) {
+    /// Виводить увесь екран.
+    pub fn draw(&mut self, f: &Frame) {
         for r in 0..ROWS {
-            let mut cursor_ok = false;
+            self.command(0x80 | ROW_OFFSETS[r]);
             for c in 0..COLS {
-                let b = f.buf[r][c];
-                if self.shadow[r][c] == b {
-                    cursor_ok = false;
-                    continue;
-                }
-                if !cursor_ok {
-                    self.command(0x80 | (ROW_OFFSETS[r] + c as u8));
-                    cursor_ok = true;
-                }
-                self.send(b, RS);
-                self.shadow[r][c] = b;
+                self.send(f.buf[r][c], RS);
             }
         }
     }

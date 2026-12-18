@@ -5,6 +5,11 @@ use embedded_hal::i2c::I2c;
 
 pub const ADDRS: [u8; 2] = [0x44, 0x45]; // ADDR -> GND / VDD
 
+/// Програмний скид (після повторного підключення). Датчик готовий через ~1.5 мс.
+pub fn soft_reset<I: I2c>(i2c: &mut I, addr: u8) -> bool {
+    i2c.write(addr, &[0x30, 0xA2]).is_ok()
+}
+
 /// Одиночний вимір, висока повторюваність, без clock stretching.
 pub fn start<I: I2c>(i2c: &mut I, addr: u8) -> bool {
     i2c.write(addr, &[0x24, 0x00]).is_ok()

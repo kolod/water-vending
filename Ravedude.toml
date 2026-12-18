@@ -1,0 +1,23 @@
+# Нестандартна плата: голий ATmega328P, внутрішній RC 8 МГц, без бутлоадера.
+# Прошивка через Arduino as ISP (скетч ArduinoISP на окремій Arduino).
+
+[general]
+# Програматор підключено до віддаленого ПК (Win7) і прокинуто через tools/serial-relay.py.
+# Якщо програматор локальний, вкажіть COM-порт, напр. "COM7".
+# Можна перевизначити змінною оточення RAVEDUDE_PORT.
+port = "net:127.0.0.1:5001"
+# UART цільового МК не виведений на програматор, тому консоль не відкриваємо.
+open-console = false
+
+[board]
+name = "water-vending (ATmega328P, int. RC 8 MHz, ISP)"
+
+[board.reset]
+# ArduinoISP сам тримає RESET цілі, натискати нічого не треба.
+automatic = true
+
+[board.avrdude]
+programmer = "stk500v1"   # протокол ArduinoISP
+partno = "atmega328p"
+baudrate = 19200          # швидкість, яку використовує скетч ArduinoISP
+do-chip-erase = true      # без бутлоадера flash треба стирати перед записом

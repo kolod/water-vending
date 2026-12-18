@@ -1,0 +1,36 @@
+[package]
+name = "water-vending"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Water vending machine firmware for ATmega328P in Rust (avr-hal)"
+
+[[bin]]
+name = "water-vending"
+test = false
+bench = false
+
+[dependencies]
+panic-halt = "1.0"
+ufmt = "0.2"
+embedded-hal = "1.0"
+embedded-hal-bus = "0.3"
+avr-device = { version = "0.8", features = ["atmega328p"] }
+
+[dependencies.atmega-hal]
+git = "https://github.com/rahix/avr-hal"
+features = ["atmega328p", "rt"]
+
+# Розмір прошивки критичний (32 КБ flash), тому оптимізуємо під розмір і в debug.
+[profile.dev]
+panic = "abort"
+lto = true
+opt-level = "s"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+debug = true
+lto = true
+opt-level = "s"

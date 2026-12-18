@@ -1,0 +1,5 @@
+[toolchain]
+# Та сама версія nightly, що зафіксована в avr-hal
+channel = "nightly-2026-10-31"
+components = ["rust-src"]
+profile = "minimal"

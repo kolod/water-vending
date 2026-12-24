@@ -20,6 +20,11 @@
 //! немає протоку -> аварія, доза не завершена (ПУСК - спробувати ще раз);
 //! немає води в баці -> аварія, доза завершена.
 //!
+//! Несправність датчиків рівня: верхній каже «вода є», а нижній «води немає»
+//! (фізично неможливо) довше LEVEL_FAULT_MS. Тоді набір вимкнено (не ризикуємо
+//! переливом), видача заблокована (нижній - захист від сухого ходу). Знімається
+//! сама, щойно датчики знову узгоджені.
+//!
 //! Уся вода, що пройшла через датчик протоку, одразу додається в підсумки,
 //! час роботи насоса - щойно насос вимикається.
 
@@ -49,6 +54,9 @@ const DONE_SHOW_MS: u32 = 5_000;
 const ALARM_SHOW_MS: u32 = 10_000;
 /// Довге натискання СТОП (вхід/вихід сервісу); коротше - коротке натискання.
 pub const LONG_PRESS_MS: u32 = 3_000;
+/// Скільки має триматися неузгодженість датчиків рівня, щоб вважати їх несправними
+/// (хвилі в баці не спрацьовують).
+const LEVEL_FAULT_MS: u32 = 10_000;
 /// Мінімальний інтервал між перемиканнями насоса набору
 /// (і затримка першого ввімкнення після старту, поки всталяться датчики).
 const FILL_MIN_SWITCH_MS: u32 = 3_000;
@@ -129,6 +137,9 @@ pub struct Control {
     pub low: bool,
     pub high: bool,
     pub door_closed: bool,
+    /// Несправність датчиків рівня (верхній «вода є», нижній «немає»).
+    pub level_fault: bool,
+    level_odd_t: u32,
     /// Коли СТОП востаннє натиснули (для довгого натискання).
     pub stop_t: u32,
     /// Лічильник коротких натискань СТОП (відпущено раніше LONG_PRESS_MS), по колу.
@@ -173,6 +184,8 @@ impl Control {
             low: false,
             high: false,
             door_closed: false,
+            level_fault: false,
+            level_odd_t: 0,
             stop_t: 0,
             stop_clicks: 0,
             disp: Disp::Idle,
@@ -257,8 +270,18 @@ impl Control {
         self.door_closed = self.db_door.update(act & IN_DOOR != 0, now);
         let can_start = start_pressed && self.low;
 
-        // ---- Набір у бак: поки верхній рівень = 0 ----
-        let want_fill = !self.high;
+        // ---- Узгодженість датчиків рівня ----
+        if self.high && !self.low {
+            if now.wrapping_sub(self.level_odd_t) >= LEVEL_FAULT_MS {
+                self.level_fault = true;
+            }
+        } else {
+            self.level_odd_t = now;
+            self.level_fault = false;
+        }
+
+        // ---- Набір у бак: поки верхній рівень = 0 (і датчики справні) ----
+        let want_fill = !self.high && !self.level_fault;
         if want_fill != self.fill_on && now.wrapping_sub(self.fill_switch_t) >= FILL_MIN_SWITCH_MS {
             self.fill_on = want_fill;
             self.fill_switch_t = now;

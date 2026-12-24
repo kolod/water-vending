@@ -206,7 +206,10 @@ fn put_pump(f: &mut Frame, row: usize, t: &Totals) {
 fn draw_customer(f: &mut Frame, c: &Control, now: u32) {
     match c.disp {
         Disp::Idle => {
-            if c.low {
+            if c.level_fault {
+                f.at(4, 0).text("НЕСПРАВНІСТЬ");
+                f.at(3, 1).text("датчиків рівня");
+            } else if c.low {
                 f.at(6, 0).text("ГОТОВ");
                 f.at(14, 3).text("ПУСК");
             } else {
@@ -248,7 +251,9 @@ fn draw_customer(f: &mut Frame, c: &Control, now: u32) {
 
 /// Екран 6: обслуговування (двері відчинені).
 fn draw_maintenance(f: &mut Frame, c: &Control, th: Option<Reading>) {
-    if c.dose_active() {
+    if c.level_fault {
+        f.at(0, 0).text("Обсл. ДАТЧИКИ РІВНЯ!");
+    } else if c.dose_active() {
         f.at(0, 0).text("Обсл. Видача ");
         put_fixed2(f, centiliters(c.dose_poured()));
     } else {

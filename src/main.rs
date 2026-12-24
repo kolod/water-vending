@@ -1,9 +1,9 @@
 //! Автомат з продажу води: ATmega328P, внутрішній RC 8 МГц.
 //!
-//! Входи (активний рівень 1):
+//! Входи (активний рівень 0, підтяжки зовнішні; датчику протоку полярність не важлива):
 //!   PD0 пуск, PD1 стоп, PD2 імпульси датчика протоку (INT0, 450 імп/л),
-//!   PD4 нижній рівень у баці (1 = вода є), PD5 верхній рівень (1 = вода є),
-//!   PD6 кінцевик дверей (1 = зачинені). Відчинені = обслуговування: на екрані
+//!   PD4 нижній рівень у баці (0 = вода є), PD5 верхній рівень (0 = вода є),
+//!   PD6 кінцевик дверей (0 = зачинені). Відчинені = обслуговування: на екрані
 //!   підсумки (видана вода, час роботи насоса видачі); набір і видача працюють далі.
 //! Виходи (1 = увімкнено):
 //!   PB6 насос набору в бак, PB1 насос видачі, PB5 клапан видачі, PB7 обігрів труб.
@@ -65,11 +65,11 @@ const LCD_ADDRS: [u8; 16] = [
     0x3E,
 ];
 const LCD_REFRESH_MS: u32 = 250;
-/// Як часто переініціалізувати дисплей (і шукати його, якщо відпав).
+/// Як часто повторно налаштовувати дисплей (без блимання) і перевіряти, чи він на місці.
 const LCD_REINIT_MS: u32 = 5_000;
-
-/// EEPROM: [0]=0xA5, [1..3]=лічильник запусків u16; підсумки - див. `storage.rs`.
-const EE_MAGIC: u8 = 0xA5;
+/// Повна синхронізація 4-бітного режиму (може ледь помітно блимнути): після помилок
+/// I2C з дисплеєм одразу, інакше про запас не частіше ніж раз на стільки.
+const LCD_RESYNC_MS: u32 = 10 * 60_000;
 
 type CoreClock = atmega_hal::clock::MHz8;
 type Delay = atmega_hal::delay::Delay<CoreClock>;
@@ -197,9 +197,10 @@ fn main() -> ! {
     pins.pb7.into_output();
 
     // --- Входи; читаються в перериванні через PIND ---
+    // Активний рівень 0; підтяжки стоять на платі ззовні, внутрішні не вмикаємо.
     pins.pd0.into_floating_input();
     pins.pd1.into_floating_input();
-    pins.pd2.into_pull_up_input(); // INT0; pull-up для відкритого колектора датчика
+    pins.pd2.into_floating_input(); // INT0
     pins.pd4.into_floating_input();
     pins.pd5.into_floating_input();
     pins.pd6.into_floating_input();
@@ -212,18 +213,8 @@ fn main() -> ! {
     let mut watchdog = wdt::Wdt::new(dp.WDT, &dp.CPU.mcusr());
     watchdog.start(wdt::Timeout::Ms2000).unwrap();
 
-    // --- EEPROM: лічильник запусків і загальний об'єм ---
+    // --- EEPROM: підсумки (вода, час роботи насоса видачі) ---
     let mut ee = atmega_hal::Eeprom::new(dp.EEPROM);
-    let mut boots: u16 = if ee.read_byte(0) == EE_MAGIC {
-        u16::from_le_bytes([ee.read_byte(1), ee.read_byte(2)])
-    } else {
-        0
-    };
-    boots = boots.wrapping_add(1);
-    ee.write_byte(0, EE_MAGIC);
-    let b = boots.to_le_bytes();
-    ee.write_byte(1, b[0]);
-    ee.write_byte(2, b[1]);
     let (mut store, mut saved) = Store::load(&mut ee);
     interrupt::free(|cs| CTRL.borrow(cs).borrow_mut().totals = saved);
 
@@ -270,6 +261,7 @@ fn main() -> ! {
     let mut frame = Frame::new();
     let mut lcd_t: u32 = now;
     let mut lcd_reinit_t: u32 = now;
+    let mut lcd_resync_t: u32 = now;
 
     loop {
         watchdog.feed();
@@ -366,7 +358,7 @@ fn main() -> ! {
             if door_opened || pause_over || too_long {
                 saved = c.totals;
                 dirty_since = None;
-                // false = усі 63 слоти зношені; тоді видно «зн:63» на сервісному екрані
+                // false = усі 64 слоти зношені; тоді видно «зн:64» на сервісному екрані
                 let _ = store.save(&mut ee, &saved);
             }
         }
@@ -380,10 +372,15 @@ fn main() -> ! {
             if busfix::sda_stuck() {
                 busfix::recover(&mut delay);
             }
-            let alive = lcd.as_ref().is_some_and(|l| ping(l.addr()));
+            // Зниклим вважаємо лише після 3 невдалих перевірок поспіль (завади).
+            let alive = lcd.as_ref().is_some_and(|l| (0..3).any(|_| ping(l.addr())));
             if alive {
                 if let Some(l) = lcd.as_mut() {
-                    l.init(false);
+                    if l.had_errors() || now.wrapping_sub(lcd_resync_t) >= LCD_RESYNC_MS {
+                        lcd_resync_t = now;
+                        l.resync();
+                    }
+                    l.refresh();
                 }
             } else {
                 lcd = find(&LCD_ADDRS).map(|a| Lcd::new(RefCellDevice::new(&i2c), Delay::new(), a));
@@ -404,10 +401,8 @@ fn main() -> ! {
                 }
                 f.at(14, 1);
                 ufmt::uwrite!(f, "{}", interrupt::free(|cs| PULSES.borrow(cs).get())).ok();
-                f.at(0, 2).text("Запусків: ");
-                ufmt::uwrite!(f, "{}", boots).ok();
                 // номер останнього запису підсумків і кількість зношених слотів
-                f.at(0, 3).text("EE №");
+                f.at(0, 2).text("EE №");
                 ufmt::uwrite!(f, "{} зн:{}", store.seq, store.bad_slots()).ok();
             } else if !c.door_closed {
                 // Обслуговування: двері відчинені. Набір і видача працюють як завжди.

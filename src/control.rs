@@ -50,7 +50,7 @@ const BTN_DEBOUNCE_MS: u16 = 30;
 const LEVEL_DEBOUNCE_MS: u16 = 500;
 const DOOR_DEBOUNCE_MS: u16 = 100;
 
-// Біти PIND
+// Біти PIND. Активний рівень входів - 0 (замикання на GND, внутрішній pull-up).
 const IN_START: u8 = 1 << 0;
 const IN_STOP: u8 = 1 << 1;
 const IN_LOW: u8 = 1 << 4;
@@ -235,16 +235,17 @@ impl Control {
     /// Один крок керування. `pind` - стан PIND, `p` - лічильник імпульсів протоку.
     /// Повертає біти виходів PORTB (у межах [`OUT_MASK`]).
     pub fn tick(&mut self, now: u32, pind: u8, p: u32) -> u8 {
-        // ---- Входи ----
-        let start = self.db_start.update(pind & IN_START != 0, now);
-        let stop = self.db_stop.update(pind & IN_STOP != 0, now);
+        // ---- Входи (активний 0: інвертуємо, далі 1 = активний) ----
+        let act = !pind;
+        let start = self.db_start.update(act & IN_START != 0, now);
+        let stop = self.db_stop.update(act & IN_STOP != 0, now);
         let start_pressed = start && !self.start;
         let stop_pressed = stop && !self.stop;
         self.start = start;
         self.stop = stop;
-        self.low = self.db_low.update(pind & IN_LOW != 0, now);
-        self.high = self.db_high.update(pind & IN_HIGH != 0, now);
-        self.door_closed = self.db_door.update(pind & IN_DOOR != 0, now);
+        self.low = self.db_low.update(act & IN_LOW != 0, now);
+        self.high = self.db_high.update(act & IN_HIGH != 0, now);
+        self.door_closed = self.db_door.update(act & IN_DOOR != 0, now);
 
         // ---- Набір у бак: поки верхній рівень = 0 ----
         let want_fill = !self.high;

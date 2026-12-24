@@ -72,11 +72,14 @@ pub struct Lcd<I, D> {
     i2c: I,
     delay: D,
     addr: u8,
+    /// Була помилка I2C під час обміну з дисплеєм (ознака завади):
+    /// при наступній переініціалізації потрібна повна синхронізація.
+    errors: bool,
 }
 
 impl<I: I2c, D: DelayNs> Lcd<I, D> {
     pub fn new(i2c: I, delay: D, addr: u8) -> Self {
-        let mut lcd = Lcd { i2c, delay, addr };
+        let mut lcd = Lcd { i2c, delay, addr, errors: false };
         lcd.init(true);
         lcd
     }
@@ -85,14 +88,24 @@ impl<I: I2c, D: DelayNs> Lcd<I, D> {
         self.addr
     }
 
-    /// Ініціалізація контролера. Повторна (`full = false`) повертає 4-бітну
-    /// синхронізацію і режими після завад, але не гасить і не очищає екран,
-    /// тому не блимає. Вміст відновить наступний [`Lcd::draw`].
+    pub fn had_errors(&self) -> bool {
+        self.errors
+    }
+
+    /// Повна ініціалізація (після підключення / ввімкнення дисплея).
     pub fn init(&mut self, full: bool) {
         if full {
             self.delay.delay_ms(50);
         }
-        // Перехід у 4-бітний режим з будь-якого стану контролера.
+        self.resync();
+        self.setup(full);
+    }
+
+    /// Перехід у 4-бітний режим з будь-якого стану контролера (лікує втрату
+    /// синхронізації півбайтів після завад). Помітно на екрані: проміжні команди
+    /// 0x33/0x32 на мить вмикають 8-бітний режим, а біт кількості рядків береться
+    /// з непід'єднаних D3..D0, тож рядки можуть блимнути. Тому - лише за потреби.
+    pub fn resync(&mut self) {
         self.nibble(0x3);
         self.delay.delay_ms(5);
         self.nibble(0x3);
@@ -101,8 +114,18 @@ impl<I: I2c, D: DelayNs> Lcd<I, D> {
         self.delay.delay_ms(1);
         self.nibble(0x2);
         self.delay.delay_ms(1);
+        self.errors = false;
+    }
+
+    /// Повторне налаштування режимів у 4-бітному режимі. Команди ставлять ті самі
+    /// значення, тож на екрані нічого не змінюється (не блимає).
+    pub fn refresh(&mut self) {
+        self.setup(false);
+    }
+
+    fn setup(&mut self, clear: bool) {
         self.command(0x28); // 4 біти, 2 логічні рядки (=4 фізичні для 20x4), шрифт 5x8
-        if full {
+        if clear {
             self.command(0x08); // дисплей вимкнено
             self.command(0x01); // очистити
         }
@@ -115,14 +138,18 @@ impl<I: I2c, D: DelayNs> Lcd<I, D> {
 
     fn nibble(&mut self, n: u8) {
         let b = (n << 4) | BL;
-        let _ = self.i2c.write(self.addr, &[b | EN, b]);
+        if self.i2c.write(self.addr, &[b | EN, b]).is_err() {
+            self.errors = true;
+        }
     }
 
     fn send(&mut self, v: u8, rs: u8) {
         let hi = (v & 0xF0) | BL | rs;
         let lo = (v << 4) | BL | rs;
         // Один I2C-пакет: строб E для старшого і молодшого півбайта.
-        let _ = self.i2c.write(self.addr, &[hi | EN, hi, lo | EN, lo]);
+        if self.i2c.write(self.addr, &[hi | EN, hi, lo | EN, lo]).is_err() {
+            self.errors = true;
+        }
     }
 
     fn command(&mut self, c: u8) {

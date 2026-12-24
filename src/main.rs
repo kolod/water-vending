@@ -18,11 +18,13 @@
 #![no_std]
 #![no_main]
 #![feature(abi_avr_interrupt)]
+#![feature(asm_experimental_arch)]
 
 mod busfix;
 mod charset;
 mod control;
 mod lcd;
+mod romcrc;
 mod sht3x;
 mod storage;
 mod totals;
@@ -36,8 +38,12 @@ use embedded_hal::i2c::I2c as _;
 use embedded_hal_bus::i2c::RefCellDevice;
 use panic_halt as _;
 
-use control::{Control, Disp, LIMIT_LITERS, PAUSE_TIMEOUT_MS, PULSES_PER_L, PauseReason, StopReason};
+use control::{
+    Control, DISPENSE_MAX_MS, Disp, LIMIT_LITERS, LONG_PRESS_MS, PAUSE_TIMEOUT_MS, PULSES_PER_L,
+};
 use lcd::{Frame, Lcd};
+use romcrc::Status as RomStatus;
+use sht3x::Reading;
 use storage::{Store, Totals};
 use twi::Twi;
 
@@ -57,8 +63,10 @@ const SHT_MAX_ERRORS: u8 = 3;
 const SAVE_PAUSE_MS: u32 = 60_000;
 const SAVE_MAX_DELAY_MS: u32 = 15 * 60_000;
 
-/// Утримання СТОП у режимі очікування -> сервісний екран.
-const SERVICE_HOLD_MS: u32 = 3_000;
+/// Сервісний екран: автовихід, якщо стільки часу не натискали СТОП.
+const SERVICE_TIMEOUT_MS: u32 = 120_000;
+/// Скільки сторінок у сервісі (7.1 входи, 7.2 налаштування, 7.3 версія).
+const SERVICE_PAGES: u8 = 3;
 
 const LCD_ADDRS: [u8; 16] = [
     0x27, 0x3F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D,
@@ -131,45 +139,56 @@ fn put_temp(f: &mut Frame, t10: i16) {
     ufmt::uwrite!(f, "{}.{}", a / 10, a % 10).ok();
 }
 
-/// Рядок 1: «Налито: X.XX л».
+/// Рядок 1: «  Налито: X.XX л».
 fn put_poured(f: &mut Frame, p: u32) {
-    f.at(0, 1).text("Налито: ");
+    f.at(2, 1).text("Налито: ");
     put_fixed2(f, centiliters(p));
     f.text(" л");
 }
 
-fn put_temp_or_err(f: &mut Frame, temp: Option<i16>) {
-    match temp {
-        Some(t) => {
-            put_temp(f, t);
+/// Рядок 2: «  Час: X.X с» (робота насоса в дозі).
+fn put_time(f: &mut Frame, ms: u32) {
+    f.at(2, 2);
+    ufmt::uwrite!(f, "Час: {}.{} с", ms / 1000, (ms % 1000) / 100).ok();
+}
+
+/// « T:+12.3C  H: 30.0%» (або «помилка», якщо датчик не відповідає).
+fn put_th(f: &mut Frame, row: usize, r: Option<Reading>) {
+    f.at(1, row).text("T:");
+    match r {
+        Some(r) => {
+            put_temp(f, r.t10);
             f.text("C");
+            f.at(11, row).text("H:");
+            if r.rh10 < 100 {
+                f.put(b' ');
+            }
+            if r.rh10 < 1000 {
+                f.put(b' ');
+            }
+            ufmt::uwrite!(f, "{}.{}%", r.rh10 / 10, r.rh10 % 10).ok();
         }
         None => {
             f.text("помилка");
+            f.at(11, row).text("H:помилка");
         }
     }
 }
 
-fn tank_state(c: &Control) -> &'static str {
-    if !c.low {
-        "порож"
-    } else if c.fill_on {
-        "набір"
-    } else {
-        "повн."
-    }
-}
-
-/// Рядки 1-2: усього видано (л) і напрацювання насоса видачі (год:хв:с).
-fn put_totals(f: &mut Frame, t: &Totals) {
-    f.at(0, 1).text("Вода: ");
+/// « Вода: 123456.78 л» - усього видано.
+fn put_water(f: &mut Frame, row: usize, t: &Totals) {
+    f.at(1, row).text("Вода: ");
     ufmt::uwrite!(f, "{}.", t.liters).ok();
     let c = t.centi();
     if c < 10 {
         f.put(b'0');
     }
     ufmt::uwrite!(f, "{} л", c).ok();
-    f.at(0, 2).text("Насос: ");
+}
+
+/// « Насос: 1234:05:07» - напрацювання насоса видачі, год:хв:с.
+fn put_pump(f: &mut Frame, row: usize, t: &Totals) {
+    f.at(1, row).text("Насос: ");
     let s = t.pump_s;
     ufmt::uwrite!(f, "{}:", s / 3600).ok();
     let (m, sec) = ((s / 60) % 60, s % 60);
@@ -181,6 +200,114 @@ fn put_totals(f: &mut Frame, t: &Totals) {
         f.put(b'0');
     }
     ufmt::uwrite!(f, "{}", sec).ok();
+}
+
+/// Екрани покупця 1-5 (`docs/screens.md`).
+fn draw_customer(f: &mut Frame, c: &Control, now: u32) {
+    match c.disp {
+        Disp::Idle => {
+            if c.low {
+                f.at(6, 0).text("ГОТОВ");
+                f.at(14, 3).text("ПУСК");
+            } else {
+                f.at(5, 0).text("НЕМА ВОДИ");
+            }
+        }
+        Disp::Run { .. } => {
+            f.at(7, 0).text("ВИДАЧА");
+            put_poured(f, c.dose_poured());
+            f.at(2, 3).text("ПАУЗА");
+        }
+        Disp::Paused { t } => {
+            f.at(7, 0).text("ПАУЗА");
+            put_poured(f, c.dose_poured());
+            let left = PAUSE_TIMEOUT_MS.saturating_sub(now.wrapping_sub(t));
+            f.at(2, 2);
+            ufmt::uwrite!(f, "Стоп через: {} с", left.div_ceil(1000)).ok();
+            f.at(2, 3).text("СТОП");
+            if c.low {
+                f.at(10, 3).text("ПРОДОВЖИТИ");
+            }
+        }
+        Disp::Done { .. } | Disp::NoFlow { .. } | Disp::NoWater { .. } => {
+            let (title, col, start) = match c.disp {
+                Disp::Done { .. } => ("Готово! Дякуємо", 2, true),
+                Disp::NoFlow { .. } => ("НЕМА ПРОТОКУ", 4, true),
+                _ => ("ВОДА ЗАКІНЧИЛАСЯ", 2, false),
+            };
+            f.at(col, 0).text(title);
+            put_poured(f, c.dose_poured());
+            put_time(f, c.dose_pump_ms(now));
+            f.at(2, 3).text("ОК");
+            if start && c.low {
+                f.at(14, 3).text("ПУСК");
+            }
+        }
+    }
+}
+
+/// Екран 6: обслуговування (двері відчинені).
+fn draw_maintenance(f: &mut Frame, c: &Control, th: Option<Reading>) {
+    if c.dose_active() {
+        f.at(0, 0).text("Обсл. Видача ");
+        put_fixed2(f, centiliters(c.dose_poured()));
+    } else {
+        f.at(3, 0).text("ОБСЛУГОВУВАННЯ");
+    }
+    put_water(f, 1, &c.totals);
+    put_pump(f, 2, &c.totals);
+    put_th(f, 3, th);
+}
+
+/// Стан для сторінки 7.3.
+struct Info {
+    rom: RomStatus,
+    ee_new: bool,
+    ee_worn: u32,
+}
+
+/// Екрани 7.1-7.3: сервіс.
+fn draw_service(f: &mut Frame, page: u8, c: &Control, th: Option<Reading>, pulses: u32, info: &Info) {
+    match page {
+        0 => {
+            // Пуск, Стоп, Нижній, Верхній, Двері (1 = активний) + сирий лічильник імпульсів
+            f.at(0, 0).text("Вх П С Н В Д  імп.");
+            for (i, v) in [c.start, c.stop, c.low, c.high, c.door_closed].into_iter().enumerate() {
+                f.at(3 + 2 * i, 1).put(if v { b'1' } else { b'0' });
+            }
+            f.at(14, 1);
+            ufmt::uwrite!(f, "{}", pulses).ok();
+            put_th(f, 2, th);
+            put_water(f, 3, &c.totals);
+        }
+        1 => {
+            f.at(0, 0).text("Налаштування");
+            f.at(0, 1).text("Обігрів: ");
+            put_temp(f, HEAT_ON_T10);
+            f.text("..");
+            put_temp(f, HEAT_OFF_T10);
+            f.text("C");
+            f.at(0, 2);
+            ufmt::uwrite!(f, "Ліміт: {} л, {} с", LIMIT_LITERS, DISPENSE_MAX_MS / 1000).ok();
+            f.at(0, 3);
+            ufmt::uwrite!(f, "Автостоп паузи: {} с", PAUSE_TIMEOUT_MS / 1000).ok();
+        }
+        _ => {
+            f.at(0, 0).text("Версія: ").text(env!("CARGO_PKG_VERSION"));
+            f.at(0, 1).text("Дата  : ").text(env!("BUILD_DATE"));
+            f.at(0, 2).text("ROM   : ").text(match info.rom {
+                RomStatus::Ok => "OK",
+                RomStatus::Bad => "ПОМИЛКА",
+                RomStatus::NotSet => "без CRC",
+            });
+            f.at(0, 3).text("EEPROM: ");
+            if info.ee_worn > 0 {
+                ufmt::uwrite!(f, "зношено {}", info.ee_worn).ok();
+            } else {
+                f.text(if info.ee_new { "НОВА" } else { "OK" });
+            }
+        }
+    }
 }
 
 // ================================== main ==================================
@@ -231,6 +358,13 @@ fn main() -> ! {
     // SAFETY: усі спільні дані захищені interrupt::Mutex
     unsafe { interrupt::enable() };
 
+    // Контрольна сума прошивки (керування вже працює в перериванні).
+    let mut info = Info {
+        rom: romcrc::check(|| watchdog.feed()),
+        ee_new: store.seq == 0,
+        ee_worn: 0,
+    };
+
     // ============ Далі - некритичне: усе, що нижче, не впливає на керування ============
 
     let i2c = RefCell::new(Twi::new(dp.TWI));
@@ -243,11 +377,13 @@ fn main() -> ! {
     let mut sht_addr: Option<u8> = None;
 
     let now = millis();
-    let mut service = false;
-    let mut prev_stop = false;
-    let mut stop_since: u32 = now;
+    // Сервіс: Some((сторінка, час останнього натискання)).
+    let mut service: Option<(u8, u32)> = None;
+    let mut seen_clicks = interrupt::free(|cs| CTRL.borrow(cs).borrow().stop_clicks);
+    // Поточне довге натискання СТОП уже оброблене (чекаємо, поки відпустять).
+    let mut long_done = false;
 
-    let mut temp: Option<i16> = None;
+    let mut th: Option<Reading> = None;
     let mut sht_errors: u8 = SHT_MAX_ERRORS; // до першого виміру вважаємо невідомою
     let mut sht_pending = false;
     let mut sht_t: u32 = now;
@@ -269,17 +405,30 @@ fn main() -> ! {
         // Знімок стану керування (копія, коротка критична секція).
         let c: Control = interrupt::free(|cs| *CTRL.borrow(cs).borrow());
 
-        // ---------------- Сервісний екран (утримання СТОП) ----------------
-        if c.stop && !prev_stop {
-            stop_since = now;
+        // ---------------- Сервісний екран ----------------
+        // Вхід: утримати СТОП 3 с в очікуванні. Коротке натискання - наступна
+        // сторінка, довге - вихід; автовихід через 120 с без натискань.
+        let long = c.stop && now.wrapping_sub(c.stop_t) >= LONG_PRESS_MS && !long_done;
+        if !c.stop {
+            long_done = false;
         }
-        prev_stop = c.stop;
-        if c.disp == Disp::Idle && c.stop && now.wrapping_sub(stop_since) >= SERVICE_HOLD_MS {
-            service = !service;
-            stop_since = now; // наступне перемикання ще через 3 с утримання
-        }
+        let clicks = c.stop_clicks.wrapping_sub(seen_clicks);
+        seen_clicks = c.stop_clicks;
+        service = match service {
+            None if long && c.disp == Disp::Idle => {
+                long_done = true;
+                Some((0, now))
+            }
+            Some(_) if long => {
+                long_done = true;
+                None
+            }
+            Some((page, _)) if clicks != 0 => Some(((page + clicks % SERVICE_PAGES) % SERVICE_PAGES, now)),
+            Some((_, t)) if now.wrapping_sub(t) >= SERVICE_TIMEOUT_MS => None,
+            sv => sv,
+        };
         if c.disp != Disp::Idle {
-            service = false;
+            service = None;
         }
 
         // ---------------- Температура і обігрів ----------------
@@ -290,8 +439,8 @@ fn main() -> ! {
             if now.wrapping_sub(sht_t) >= 20 {
                 sht_pending = false;
                 match sht_addr.and_then(|a| sht3x::read(&mut sht_dev, a)) {
-                    Some(t) => {
-                        temp = Some(t);
+                    Some(r) => {
+                        th = Some(r);
                         sht_errors = 0;
                     }
                     None => {
@@ -327,9 +476,9 @@ fn main() -> ! {
             }
         }
         if sht_errors >= SHT_MAX_ERRORS {
-            temp = None;
+            th = None;
             heat_on = true; // датчик несправний: гріємо про всяк випадок
-        } else if let Some(t) = temp {
+        } else if let Some(t) = th.map(|r| r.t10) {
             if t < HEAT_ON_T10 {
                 heat_on = true;
             } else if t > HEAT_OFF_T10 {
@@ -340,7 +489,7 @@ fn main() -> ! {
         // Передати керуванню прапорці (виходи виставить переривання).
         interrupt::free(|cs| {
             let mut k = CTRL.borrow(cs).borrow_mut();
-            k.service = service;
+            k.service = service.is_some();
             k.heat_on = heat_on;
         });
 
@@ -358,8 +507,10 @@ fn main() -> ! {
             if door_opened || pause_over || too_long {
                 saved = c.totals;
                 dirty_since = None;
-                // false = усі 64 слоти зношені; тоді видно «зн:64» на сервісному екрані
+                // false = усі 64 слоти зношені; видно на сторінці 7.3 («зношено 64»)
                 let _ = store.save(&mut ee, &saved);
+                info.ee_new = store.seq == 0;
+                info.ee_worn = store.bad_slots();
             }
         }
         prev_door_closed = c.door_closed;
@@ -391,89 +542,14 @@ fn main() -> ! {
             lcd_t = now;
             let f = &mut frame;
             f.clear();
-            if service {
-                // Пуск, Стоп, Нижній, Верхній, Двері + сирий лічильник імпульсів
-                f.at(0, 0).text("Вх П С Н В Д  імп.");
-                f.at(2, 1);
-                for v in [c.start, c.stop, c.low, c.high, c.door_closed] {
-                    f.put(b' ');
-                    f.put(if v { b'1' } else { b'0' });
-                }
-                f.at(14, 1);
-                ufmt::uwrite!(f, "{}", interrupt::free(|cs| PULSES.borrow(cs).get())).ok();
-                // номер останнього запису підсумків і кількість зношених слотів
-                f.at(0, 2).text("EE №");
-                ufmt::uwrite!(f, "{} зн:{}", store.seq, store.bad_slots()).ok();
+            if let Some((page, _)) = service {
+                let pulses = interrupt::free(|cs| PULSES.borrow(cs).get());
+                draw_service(f, page, &c, th, pulses, &info);
             } else if !c.door_closed {
                 // Обслуговування: двері відчинені. Набір і видача працюють як завжди.
-                if c.dose_active() {
-                    f.at(0, 0).text("Обсл. Видача ");
-                    put_fixed2(f, centiliters(c.dose_poured()));
-                } else {
-                    f.at(0, 0).text("ОБСЛУГОВУВАННЯ");
-                }
-                put_totals(f, &c.totals);
-                f.at(0, 3).text("Бак:");
-                f.text(tank_state(&c));
-                f.text(" T:");
-                put_temp_or_err(f, temp);
+                draw_maintenance(f, &c, th);
             } else {
-                let mut temp_line = true;
-                match c.disp {
-                    Disp::Idle => {
-                        f.at(0, 0).text(if c.low { "Натисніть ПУСК" } else { "НЕМАЄ ВОДИ" });
-                        f.at(0, 1).text("СТОП: пауза/кінець");
-                        f.at(0, 2).text("Бак:");
-                        f.text(tank_state(&c));
-                    }
-                    Disp::Run { .. } => {
-                        f.at(0, 0).text("Видача... СТОП-пауза");
-                        put_poured(f, c.dose_poured());
-                        f.at(0, 2);
-                        ufmt::uwrite!(f, "{} с  ", c.dose_pump_ms(now) / 1000).ok();
-                        ufmt::uwrite!(f, "{}.{} л/хв", c.lpm10 / 10, c.lpm10 % 10).ok();
-                    }
-                    Disp::Paused { t_off, why } => {
-                        f.at(0, 0);
-                        match why {
-                            PauseReason::Button => {
-                                f.text("ПАУЗА");
-                            }
-                            PauseReason::Limit => {
-                                ufmt::uwrite!(f, "Пауза: ліміт {} л", LIMIT_LITERS).ok();
-                            }
-                            PauseReason::Timeout => {
-                                f.text("Пауза: ліміт часу");
-                            }
-                        }
-                        put_poured(f, c.dose_poured());
-                        f.at(0, 2).text("ПУСК-далі СТОП-стоп");
-                        let left = PAUSE_TIMEOUT_MS.saturating_sub(now.wrapping_sub(t_off)) / 1000;
-                        f.at(0, 3);
-                        ufmt::uwrite!(f, "Автостоп через {} с", left).ok();
-                        temp_line = false;
-                    }
-                    Disp::Closing { why, .. } | Disp::Done { why, .. } => {
-                        let (poured, pump_ms) = match c.disp {
-                            Disp::Done { poured, pump_ms, .. } => (poured, pump_ms),
-                            _ => (c.dose_poured(), c.dose_pump_ms(now)),
-                        };
-                        f.at(0, 0).text(match why {
-                            StopReason::StopButton => "Готово! Дякуємо",
-                            StopReason::PauseTimeout => "Завершено (пауза)",
-                            StopReason::NoWater => "Немає води в баці",
-                            StopReason::NoFlow => "Немає протоку води",
-                        });
-                        put_poured(f, poured);
-                        f.at(0, 2);
-                        ufmt::uwrite!(f, "Час: {}.{} с", pump_ms / 1000, (pump_ms % 1000) / 100).ok();
-                    }
-                }
-                if temp_line {
-                    f.at(0, 3).text("T:");
-                    put_temp_or_err(f, temp);
-                    f.at(10, 3).text(if heat_on { "обігр:увім" } else { "обігр:вимк" });
-                }
+                draw_customer(f, &c, now);
             }
             if let Some(l) = lcd.as_mut() {
                 l.draw(f);

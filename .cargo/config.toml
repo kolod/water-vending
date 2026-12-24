@@ -3,7 +3,8 @@ target = "avr-none"
 rustflags = ["-C", "target-cpu=atmega328p"]
 
 [target.'cfg(target_arch = "avr")']
-runner = "ravedude"
+# Перед прошиванням вписує в ELF контрольну суму ROM (tools/flash.py), далі ravedude.
+runner = ["python", "tools/flash.py"]
 
 [unstable]
 build-std = ["core"]

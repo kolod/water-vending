@@ -15,16 +15,27 @@ pub fn start<I: I2c>(i2c: &mut I, addr: u8) -> bool {
     i2c.write(addr, &[0x24, 0x00]).is_ok()
 }
 
-/// Повертає температуру в десятих °C, або None при помилці зв'язку/CRC.
-pub fn read<I: I2c>(i2c: &mut I, addr: u8) -> Option<i16> {
+/// Результат виміру: температура, десяті °C; відносна вологість, десяті %.
+#[derive(Clone, Copy)]
+pub struct Reading {
+    pub t10: i16,
+    pub rh10: u16,
+}
+
+/// Читає результат виміру, або None при помилці зв'язку/CRC.
+pub fn read<I: I2c>(i2c: &mut I, addr: u8) -> Option<Reading> {
     let mut b = [0u8; 6];
     i2c.read(addr, &mut b).ok()?;
-    if crc8(&b[0..2]) != b[2] {
+    if crc8(&b[0..2]) != b[2] || crc8(&b[3..5]) != b[5] {
         return None;
     }
-    let raw = u16::from_be_bytes([b[0], b[1]]) as i32;
-    // T = -45 + 175 * raw / 65535  (у десятих градуса)
-    Some((-450 + (1750 * raw + 32767) / 65535) as i16)
+    let t = u16::from_be_bytes([b[0], b[1]]) as i32;
+    let h = u16::from_be_bytes([b[3], b[4]]) as u32;
+    Some(Reading {
+        // T = -45 + 175 * raw / 65535,  RH = 100 * raw / 65535  (у десятих)
+        t10: (-450 + (1750 * t + 32767) / 65535) as i16,
+        rh10: ((1000 * h + 32767) / 65535) as u16,
+    })
 }
 
 /// CRC-8 (поліном 0x31, початкове 0xFF), як у SHT3x.

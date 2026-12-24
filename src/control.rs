@@ -71,6 +71,8 @@ pub const OUT_VALVE: u8 = 1 << 5;
 pub const OUT_FILL: u8 = 1 << 6;
 pub const OUT_HEAT: u8 = 1 << 7;
 pub const OUT_MASK: u8 = OUT_PUMP | OUT_VALVE | OUT_FILL | OUT_HEAT;
+/// Виходи з активним рівнем 0: насос набору (0 = увімкнено). Решта: 1 = увімкнено.
+pub const OUT_INVERTED: u8 = OUT_FILL;
 
 /// Антидребезг: стан змінюється, якщо новий рівень тримається `ms` мілісекунд.
 #[derive(Clone, Copy)]
@@ -235,7 +237,7 @@ impl Control {
     }
 
     /// Один крок керування. `pind` - стан PIND, `p` - лічильник імпульсів протоку.
-    /// Повертає біти виходів PORTB (у межах [`OUT_MASK`]).
+    /// Повертає рівні виходів PORTB (у межах [`OUT_MASK`], з урахуванням [`OUT_INVERTED`]).
     pub fn tick(&mut self, now: u32, pind: u8, p: u32) -> u8 {
         // ---- Входи (активний 0: інвертуємо, далі 1 = активний) ----
         let act = !pind;
@@ -361,6 +363,6 @@ impl Control {
         if self.heat_on {
             out |= OUT_HEAT;
         }
-        out
+        out ^ OUT_INVERTED
     }
 }
